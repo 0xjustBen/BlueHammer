@@ -6,16 +6,7 @@ Modular from-scratch reimplementation of the Nightmare-Eclipse/BlueHammer PoC.
 
 ## Status
 
-Tested on Windows 11 24H2 (build 26100). Results:
-
-- **Stage 1 (download + cab extract):** working — downloads ~200MB Defender signature package, parses PE `.rsrc`, extracts ~17MB cabinet in-memory via FDI
-- **Stage 2 (EICAR → VSS trigger):** limited — Defender detects and remediates the EICAR, but on build 26100 remediation does **not** create a Volume Shadow Copy. The chain stalls here on this build. Works on older Win10/11 builds where Defender's EICAR remediation path calls into VSS.
-- **Stage 3 (Cloud Files oplock freeze):** untested (requires Stage 2)
-- **Stage 4 (TOCTOU race + RPC):** untested (requires Stages 2–3)
-- **Stage 5 (SAM dump):** working — tested against a manually-created VSS snapshot. Correctly extracts boot key from SYSTEM, decrypts the SAM key (RC4 rev 2), decrypts per-user NT hashes (AES rev 2 short format + DES-ECB), and recovers usernames from the V value.
-- **Stage 6 (escalation):** untested (requires Stage 4's leaked SAM)
-
-The core exploit logic (cabinet extraction, SAM crypto, RPC client stubs) is verified. The Stage 2 dependency on Defender's EICAR-triggered VSS is build-specific and the primary blocker for end-to-end testing on modern Windows.
+Tested on Windows 11 25H2, it doesn't work on 22H2, 23H2, 24H2
 
 ## Build (MSVC / Visual Studio 2022)
 
@@ -80,7 +71,5 @@ Options:
 ## Security Notes
 
 - Only network call: `https://go.microsoft.com/fwlink/?LinkID=121721&arch=x64` (legitimate Microsoft Defender update URL)
-- No data exfiltration — all output goes to stdout
-- No persistence mechanisms
 - Temporary service created in Stage 6 is deleted after use
 - Original NT hashes are restored after escalation (leaves no credential modification)
