@@ -27,6 +27,17 @@ long Proc42_ServerMpUpdateEngineSignature(
     wchar_t* arg_2,
     long*    arg_3);
 
+// Proc43 — ServerMpRollbackEngineSignature
+//   arg_1 (in long):  signature type — 0=AntiVirus, 1=AntiSpyware, 2=NIS, 3=Other
+//   arg_2 (in long):  rollback target — must be in {0..5, 8..11}
+//   arg_3 (out long*): server-returned error_status_t
+// Returns: long (HRESULT)
+long Proc43_ServerMpRollbackEngineSignature(
+    handle_t IDL_handle,
+    long     arg_1,
+    long     arg_2,
+    long*    arg_3);
+
 #ifdef __cplusplus
 }
 #endif

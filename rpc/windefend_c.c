@@ -116,3 +116,70 @@ long Proc42_ServerMpUpdateEngineSignature(
     I_RpcFreeBuffer(&RpcMsg);
     return retval;
 }
+
+// ---------------------------------------------------------------------------
+// Proc43 — ServerMpRollbackEngineSignature
+//
+// IDL: long Proc43(
+//        [in] long arg_1,           // signature type (0..3)
+//        [in] long arg_2,           // rollback target (in {0..5, 8..11})
+//        [out] error_status_t* arg_3);
+//
+// Wire format (to server):
+//   offset 0: long arg_1   (4 bytes)
+//   offset 4: long arg_2   (4 bytes)
+// Wire format (from server):
+//   offset 0: error_status_t arg_3   (4 bytes)
+//   offset 4: long return            (4 bytes)
+// ---------------------------------------------------------------------------
+
+long Proc43_ServerMpRollbackEngineSignature(
+    handle_t IDL_handle,
+    long     arg_1,
+    long     arg_2,
+    long*    arg_3)
+{
+    RPC_MESSAGE RpcMsg;
+    RPC_STATUS  status;
+    long        retval = 0;
+    unsigned char* p;
+
+    if (!arg_3)
+        return E_INVALIDARG;
+
+    if (!IDL_handle)
+        IDL_handle = windefend_IfHandle;
+
+    *arg_3 = 0;
+
+    memset(&RpcMsg, 0, sizeof(RpcMsg));
+    RpcMsg.Handle                  = IDL_handle;
+    RpcMsg.ProcNum                 = 43;
+    RpcMsg.RpcInterfaceInformation = (void*)&windefend_ClientInterface;
+    RpcMsg.BufferLength            = 8;   // 2 longs
+
+    status = I_RpcGetBuffer(&RpcMsg);
+    if (status != RPC_S_OK)
+        return HRESULT_FROM_WIN32(status);
+
+    p = (unsigned char*)RpcMsg.Buffer;
+    *(long*)p       = arg_1;
+    *(long*)(p + 4) = arg_2;
+
+    status = I_RpcSendReceive(&RpcMsg);
+    if (status != RPC_S_OK) {
+        I_RpcFreeBuffer(&RpcMsg);
+        return HRESULT_FROM_WIN32(status);
+    }
+
+    p = (unsigned char*)RpcMsg.Buffer;
+    if (RpcMsg.BufferLength >= 8) {
+        *arg_3 = *(long*)p;
+        retval = *(long*)(p + 4);
+    } else if (RpcMsg.BufferLength >= 4) {
+        retval = *(long*)p;
+    }
+
+    I_RpcFreeBuffer(&RpcMsg);
+    return retval;
+}

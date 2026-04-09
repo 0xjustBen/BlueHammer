@@ -136,6 +136,17 @@ typedef NTSTATUS(NTAPI* fnNtCreateSymbolicLinkObject)(
     PUNICODE_STRING LinkTarget
 );
 
+// NtCreateDirectoryObjectEx — required for cross-namespace obj-mgr trick
+// (upstream BlueHammer commit bed154d). The Ex variant accepts a
+// ShadowDirectoryHandle and Flags.
+typedef NTSTATUS(NTAPI* fnNtCreateDirectoryObjectEx)(
+    PHANDLE             DirectoryHandle,
+    ACCESS_MASK         DesiredAccess,
+    POBJECT_ATTRIBUTES  ObjectAttributes,
+    HANDLE              ShadowDirectoryHandle,
+    ULONG               Flags
+);
+
 typedef NTSTATUS(NTAPI* fnNtOpenSymbolicLinkObject)(
     PHANDLE LinkHandle,
     ACCESS_MASK DesiredAccess,
@@ -167,6 +178,7 @@ struct NtApis {
     fnNtQueryDirectoryObject        NtQueryDirectoryObject;
     fnNtCreateSymbolicLinkObject    NtCreateSymbolicLinkObject;
     fnNtOpenSymbolicLinkObject      NtOpenSymbolicLinkObject;
+    fnNtCreateDirectoryObjectEx     NtCreateDirectoryObjectEx;
     fnNtClose                       NtClose;
     fnRtlDosPathNameToNtPathName_U  RtlDosPathNameToNtPathName_U;
     fnRtlInitUnicodeString          RtlInitUnicodeString;

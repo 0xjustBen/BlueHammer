@@ -18,6 +18,7 @@ BOOL InitNtApis()
     RESOLVE(NtQueryDirectoryObject);
     RESOLVE(NtCreateSymbolicLinkObject);
     RESOLVE(NtOpenSymbolicLinkObject);
+    RESOLVE(NtCreateDirectoryObjectEx);
     RESOLVE(NtClose);
     RESOLVE(RtlDosPathNameToNtPathName_U);
     RESOLVE(RtlInitUnicodeString);
