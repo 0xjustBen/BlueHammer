@@ -15,6 +15,27 @@ The end-to-end chain is:
 
 The technique is fully documented in the upstream repo's IDL (`windefend.idl`) and the original PoC. The bug is a TOCTOU between Defender's path-validate and file-open phases on the staged update directory.
 
+## Known issues / changelog
+
+### Cabinet extraction (`FDICopy` failure, issue #1)
+
+Microsoft periodically changes the compression type or cabinet layout in the
+`mpam-fe.exe` update package.  If you see:
+
+```
+[-] FDICopy (in-memory) failed or produced no files (op=4 type=0)
+```
+
+this means `FDIERROR_BAD_COMPR_TYPE`: the embedded cabinet uses a compression
+variant that the FDI in-memory path can't handle.  `DiagnoseCAB()` now runs
+before extraction and logs the exact `CFFOLDER.typeCompress` value, so you can
+confirm the type at a glance.  A file-based FDI fallback (`ExtractCabinetFileBased`)
+is invoked automatically — it writes the cabinet to `%TEMP%`, retries
+`FDICopy` with real `CreateFile` I/O callbacks, loads results back into memory,
+and cleans up the temp files.  If the fallback also fails (new compression type
+genuinely unsupported by `cabinet.dll`), the diagnostic output will make the
+compression type visible for further investigation.
+
 ## Status
 
 Tested on Azure Windows 11 Pro 25H2, OS build **26200.8037** (installed 2026-04-07), as a non-elevated user.
@@ -111,7 +132,7 @@ Options:
 
 | File | Responsibility |
 | --- | --- |
-| `src/update.cpp` | Download from Microsoft, walk PE `.rsrc`, FDI cabinet extraction in-memory |
+| `src/update.cpp` | Download from Microsoft, walk PE `.rsrc`, FDI cabinet extraction (in-memory with file-based fallback) |
 | `src/vss.cpp` | EICAR (XOR-obfuscated to avoid self-detection), `RstrtMgr.dll` oplock, VSS enumeration via `NtQueryDirectoryObject` |
 | `src/cloudfiles.cpp` | `CfRegisterSyncRoot` / `CfConnectSyncRoot` with placeholder callback that PID-matches MsMpEng and takes a freeze oplock |
 | `src/race.cpp` | Mount-point reparse buffer, object-manager symlink, batch oplock break thread, `Proc42` RPC trigger |
