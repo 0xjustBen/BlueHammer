@@ -2,6 +2,7 @@
 #include <wininet.h>
 #include <fdi.h>
 #include <shlwapi.h>
+#include <fcntl.h>
 
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "cabinet.lib")
@@ -102,7 +103,7 @@ static FNFDINOTIFY(FdiNotify)
         if (!node) return -1;
         strncpy(node->szName, pfdin->psz1 ? pfdin->psz1 : "", MAX_PATH - 1);
         node->cbData = pfdin->cb;
-        node->pData  = (PBYTE)HeapAlloc(GetProcessHeap(), 0, pfdin->cb);
+        node->pData  = (PBYTE)HeapAlloc(GetProcessHeap(), 0, pfdin->cb ? pfdin->cb : 1);
         if (!node->pData) { HeapFree(GetProcessHeap(), 0, node); return -1; }
 
         if (!g_pFdiCtx->pHead) g_pFdiCtx->pHead = node;
@@ -117,6 +118,13 @@ static FNFDINOTIFY(FdiNotify)
 
     case fdintCLOSE_FILE_INFO:
         return TRUE;
+
+    case fdintNEXT_CABINET:
+        // Cabinet is a spanning set; we only have the embedded blob so we can't
+        // follow the chain.  Tell FDI to abort gracefully rather than crash.
+        LOG_WARN("Cabinet spans multiple archives — cannot follow next cabinet '%s'",
+            pfdin->psz1 ? pfdin->psz1 : "(null)");
+        return -1;
 
     default:
         return 0;
@@ -184,11 +192,279 @@ BOOL ParsePEResourceCab(PBYTE pPE, DWORD cbPE, PBYTE* ppCab, DWORD* pcbCab)
 }
 
 // ---------------------------------------------------------------------------
+// Cabinet header diagnostics — log the compression type before extraction
+// ---------------------------------------------------------------------------
+
+static void DiagnoseCAB(PBYTE pCab, DWORD cbCab)
+{
+    // CFHEADER layout (offsets from cab start):
+    //   0  sig[4]  "MSCF"
+    //   4  reserved1[4]
+    //   8  cbCabinet[4]
+    //  12  reserved2[4]
+    //  16  coffFirstCabFolder[4]
+    //  20  coffFirstCabFile[4]
+    //  24  checksum[4]
+    //  28  versionMinor[1]
+    //  29  versionMajor[1]
+    //  30  cFolders[2]
+    //  32  cFiles[2]
+    //  34  flags[2]
+    //  36  setID[2]
+    //  38  iCabinet[2]
+    // if flags & 0x0004 (RESERVE_PRESENT):
+    //  40  cbCFHeader[2]  42  cbCFFolder[1]  43  cbCFData[1]
+    //  44  abReserve[cbCFHeader]
+    // CFFOLDER (at coffFirstCabFolder):
+    //   0  coffCabStart[4]   4  cCFData[2]   6  typeCompress[2]
+
+    if (cbCab < 40) { LOG_WARN("Cabinet too small to diagnose (%u bytes)", cbCab); return; }
+
+    WORD  flags        = *(WORD* )(pCab + 34);
+    DWORD coffFolder   = *(DWORD*)(pCab + 16);
+    WORD  cFolders     = *(WORD* )(pCab + 30);
+    BYTE  vMin         = pCab[28];
+    BYTE  vMaj         = pCab[29];
+
+    LOG_INFO("Cabinet version %u.%u, %u folder(s), flags=0x%04X", vMaj, vMin, cFolders, flags);
+
+    if (coffFolder + 8 > cbCab) {
+        LOG_WARN("coffFirstCabFolder (0x%X) out of range", coffFolder);
+        return;
+    }
+
+    WORD typeCompress = *(WORD*)(pCab + coffFolder + 6);
+    int  typeBase     = typeCompress & 0x000F;
+    static const char* const kTypeNames[] = { "NONE", "MSZIP", "QUANTUM", "LZX" };
+    const char* typeName = (typeBase <= 3) ? kTypeNames[typeBase] : "UNKNOWN";
+
+    LOG_INFO("CFFOLDER[0] typeCompress=0x%04X (%s, window/level=0x%X)",
+        typeCompress, typeName, (typeCompress >> 8) & 0xFF);
+
+    if (typeBase > 3)
+        LOG_WARN("Compression type 0x%X not supported by FDI — file-based fallback required", typeBase);
+}
+
+// ---------------------------------------------------------------------------
+// File-based FDI callbacks (fallback when in-memory extraction fails)
+// ---------------------------------------------------------------------------
+
+static WCHAR g_wszFallbackOut[MAX_PATH];
+
+static FNOPEN(FdiFileOpen)
+{
+    DWORD dwAccess = (oflag & _O_WRONLY) ? GENERIC_WRITE : GENERIC_READ;
+    DWORD dwCreate = (oflag & _O_WRONLY) ? CREATE_ALWAYS : OPEN_EXISTING;
+    HANDLE h = CreateFileA(pszFile, dwAccess,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        NULL, dwCreate, FILE_ATTRIBUTE_NORMAL, NULL);
+    return (h == INVALID_HANDLE_VALUE) ? (INT_PTR)(-1) : (INT_PTR)h;
+}
+
+static FNREAD(FdiFileRead)
+{
+    DWORD cbRead = 0;
+    if (!ReadFile((HANDLE)hf, pv, cb, &cbRead, NULL)) return (UINT)(-1);
+    return (UINT)cbRead;
+}
+
+static FNWRITE(FdiFileWrite)
+{
+    DWORD cbWritten = 0;
+    if (!WriteFile((HANDLE)hf, pv, cb, &cbWritten, NULL)) return (UINT)(-1);
+    return (UINT)cbWritten;
+}
+
+static FNCLOSE(FdiFileClose)
+{
+    CloseHandle((HANDLE)hf);
+    return 0;
+}
+
+static FNSEEK(FdiFileSeek)
+{
+    DWORD dwMethod;
+    switch (seektype) {
+    case SEEK_SET: dwMethod = FILE_BEGIN;   break;
+    case SEEK_CUR: dwMethod = FILE_CURRENT; break;
+    case SEEK_END: dwMethod = FILE_END;     break;
+    default:       return -1;
+    }
+    return (LONG)SetFilePointer((HANDLE)hf, dist, NULL, dwMethod);
+}
+
+static FNFDINOTIFY(FdiFileNotify)
+{
+    switch (fdint) {
+    case fdintCOPY_FILE: {
+        if (pfdin->psz1 && _stricmp(pfdin->psz1, "MpSigStub.exe") == 0)
+            return 0;
+
+        WCHAR wszDst[MAX_PATH];
+        wsprintfW(wszDst, L"%s\\%S", g_wszFallbackOut, pfdin->psz1 ? pfdin->psz1 : "out");
+
+        HANDLE h = CreateFileW(wszDst, GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        return (h == INVALID_HANDLE_VALUE) ? (INT_PTR)(-1) : (INT_PTR)h;
+    }
+    case fdintCLOSE_FILE_INFO:
+        return TRUE;
+    case fdintNEXT_CABINET:
+        LOG_WARN("File-based: cabinet spans — cannot follow '%s'",
+            pfdin->psz1 ? pfdin->psz1 : "(null)");
+        return -1;
+    default:
+        return 0;
+    }
+}
+
+static void RemoveDirContents(const WCHAR* wszDir)
+{
+    WCHAR wszPat[MAX_PATH];
+    wsprintfW(wszPat, L"%s\\*", wszDir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wszPat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        WCHAR wszPath[MAX_PATH];
+        wsprintfW(wszPath, L"%s\\%s", wszDir, fd.cFileName);
+        DeleteFileW(wszPath);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    RemoveDirectoryW(wszDir);
+}
+
+static BOOL ExtractCabinetFileBased(PBYTE pCab, DWORD cbCab, CAB_FILE** ppFiles)
+{
+    BOOL bResult = FALSE;
+    WCHAR wszTemp[MAX_PATH];
+    WCHAR wszTempCab[MAX_PATH];
+    GetTempPathW(MAX_PATH, wszTemp);
+
+    GUID guid;
+    CoCreateGuid(&guid);
+    WCHAR wszGuid[40];
+    StringFromGUID2(guid, wszGuid, 40);
+    wsprintfW(wszTempCab, L"%scab_%s.cab", wszTemp, wszGuid);
+    wsprintfW(g_wszFallbackOut, L"%sout_%s",  wszTemp, wszGuid);
+
+    // Write cabinet to disk
+    HANDLE hCab = CreateFileW(wszTempCab, GENERIC_WRITE, 0, NULL,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hCab == INVALID_HANDLE_VALUE) {
+        LOG_ERR("Failed to create temp cab: %u", GetLastError());
+        return FALSE;
+    }
+    DWORD cbWritten = 0;
+    WriteFile(hCab, pCab, cbCab, &cbWritten, NULL);
+    CloseHandle(hCab);
+    if (cbWritten != cbCab) {
+        LOG_ERR("Partial cab write (%u/%u bytes)", cbWritten, cbCab);
+        DeleteFileW(wszTempCab);
+        return FALSE;
+    }
+
+    if (!CreateDirectoryW(g_wszFallbackOut, NULL)) {
+        LOG_ERR("CreateDirectoryW(fallback out) failed: %u", GetLastError());
+        DeleteFileW(wszTempCab);
+        return FALSE;
+    }
+
+    // FDI with real file I/O
+    ERF erf = {0};
+    HFDI hFdi = FDICreate(FdiAlloc, FdiFree,
+        FdiFileOpen, FdiFileRead, FdiFileWrite, FdiFileClose, FdiFileSeek,
+        cpuUNKNOWN, &erf);
+    if (!hFdi) {
+        LOG_ERR("File-based FDICreate failed: %d/%d", erf.erfOper, erf.erfType);
+        goto cleanup;
+    }
+
+    {
+        // FDICopy wants ANSI path + name split at the last backslash
+        char szPath[MAX_PATH], szName[MAX_PATH];
+        WideCharToMultiByte(CP_ACP, 0, wszTemp,    -1, szPath, MAX_PATH, NULL, NULL);
+        WideCharToMultiByte(CP_ACP, 0, wszTempCab, -1, szName, MAX_PATH, NULL, NULL);
+        // szName = full path; extract basename
+        char* pSlash = strrchr(szName, '\\');
+        const char* pBaseName = pSlash ? pSlash + 1 : szName;
+        // ensure szPath ends with backslash
+        size_t n = strlen(szPath);
+        if (n > 0 && szPath[n-1] != '\\') { szPath[n] = '\\'; szPath[n+1] = 0; }
+
+        bResult = FDICopy(hFdi, (char*)pBaseName, szPath, 0, FdiFileNotify, NULL, NULL);
+        if (!bResult)
+            LOG_ERR("File-based FDICopy failed (op=%d type=%d)", erf.erfOper, erf.erfType);
+        FDIDestroy(hFdi);
+    }
+
+    if (bResult) {
+        // Load extracted files into CAB_FILE linked list
+        WCHAR wszPat[MAX_PATH];
+        wsprintfW(wszPat, L"%s\\*", g_wszFallbackOut);
+        WIN32_FIND_DATAW fd;
+        HANDLE hFind = FindFirstFileW(wszPat, &fd);
+        CAB_FILE* pHead = NULL, *pTail = NULL;
+
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+
+                WCHAR wszFile[MAX_PATH];
+                wsprintfW(wszFile, L"%s\\%s", g_wszFallbackOut, fd.cFileName);
+
+                HANDLE hFile = CreateFileW(wszFile, GENERIC_READ, FILE_SHARE_READ,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hFile == INVALID_HANDLE_VALUE) continue;
+
+                DWORD cbFile = GetFileSize(hFile, NULL);
+                CAB_FILE* node = (CAB_FILE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CAB_FILE));
+                if (!node) { CloseHandle(hFile); continue; }
+
+                WideCharToMultiByte(CP_ACP, 0, fd.cFileName, -1, node->szName, MAX_PATH, NULL, NULL);
+                node->cbData = cbFile;
+                node->pData  = (PBYTE)HeapAlloc(GetProcessHeap(), 0, cbFile ? cbFile : 1);
+                if (node->pData) {
+                    DWORD cbRead = 0;
+                    ReadFile(hFile, node->pData, cbFile, &cbRead, NULL);
+                    node->cbData = cbRead;
+                }
+                CloseHandle(hFile);
+
+                if (!pHead) pHead = node;
+                if (pTail)  pTail->next = node;
+                pTail = node;
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+
+        if (!pHead) {
+            LOG_ERR("File-based fallback: no files loaded");
+            bResult = FALSE;
+        } else {
+            DWORD nFiles = 0, cbTotal = 0;
+            for (CAB_FILE* p = pHead; p; p = p->next) { nFiles++; cbTotal += p->cbData; }
+            LOG_OK("File-based fallback: loaded %u files (%u bytes)", nFiles, cbTotal);
+            *ppFiles = pHead;
+        }
+    }
+
+cleanup:
+    RemoveDirContents(g_wszFallbackOut);
+    DeleteFileW(wszTempCab);
+    return bResult;
+}
+
+// ---------------------------------------------------------------------------
 // In-memory cabinet extraction using FDI
 // ---------------------------------------------------------------------------
 
 BOOL ExtractCabinetInMemory(PBYTE pCab, DWORD cbCab, CAB_FILE** ppFiles)
 {
+    DiagnoseCAB(pCab, cbCab);
+
     ERF erf = { 0 };
     CAB_MEM_CTX ctx = { 0 };
 
@@ -216,9 +492,14 @@ BOOL ExtractCabinetInMemory(PBYTE pCab, DWORD cbCab, CAB_FILE** ppFiles)
     g_pFdiCtx = NULL;
 
     if (!bResult || !ctx.pHead) {
-        LOG_ERR("FDICopy failed or produced no files (op=%d type=%d)", erf.erfOper, erf.erfType);
+        LOG_ERR("FDICopy (in-memory) failed or produced no files (op=%d type=%d)",
+            erf.erfOper, erf.erfType);
         FreeCabFiles(ctx.pHead);
-        return FALSE;
+
+        // Fallback: write cabinet to disk and retry with real file I/O callbacks.
+        // Handles compression types and seek patterns that confuse the in-memory path.
+        LOG_INFO("Trying file-based FDI fallback...");
+        return ExtractCabinetFileBased(pCab, cbCab, ppFiles);
     }
 
     DWORD nFiles = 0, cbTotal = 0;
